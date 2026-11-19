@@ -123,6 +123,19 @@ now**. If you closed it on purpose (for example to play a game that doesn't
 like OBS), click **Stay off 5 min**. If you ignore it, OBS comes back on its
 own after 5 minutes.
 
+**"There is a yellow border around my screen"**
+That is Windows showing that your screen is being captured. It only happens
+with one of the two capture methods OBS can use, and OBS picks one
+automatically. Tell it to use the other one:
+
+1. Open OBS from the Start menu.
+2. In the **Sources** box at the bottom, **double-click Display Capture**.
+3. Find **Capture Method** and change it from *Automatic* to
+   **DXGI Desktop Duplication**. Click **OK**.
+4. Close OBS. It comes back hidden by itself within a minute.
+
+The border is gone and clips still work the same way.
+
 **"I want to turn the whole thing off"**
 In the `obs-replay-buffer-main` folder, double-click **`uninstall`**. It
 removes the automatic start and the hidden watcher. Your clips and OBS stay.
