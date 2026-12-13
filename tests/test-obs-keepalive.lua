@@ -16,6 +16,7 @@ obslua = {
     OBS_FRONTEND_EVENT_RECORDING_STOPPED = 4,
     OBS_FRONTEND_EVENT_EXIT = 5,
     OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN = 6,
+    OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED = 7,
     obs_frontend_add_event_callback = function() end,
     timer_add = function(f, ms) timers[f] = ms end,
     timer_remove = function(f) timers[f] = nil end,
@@ -24,7 +25,9 @@ obslua = {
     obs_frontend_replay_buffer_stop = function() stops = stops + 1; active = false end,
     obs_frontend_get_replay_buffer_output = function() if available then return {} end return nil end,
     obs_output_release = function() end,
-    obs_output_get_settings = function() return nil end,
+    obs_output_get_settings = function() return replay_settings end,
+    obs_data_get_int = function(st, key) return st[key] or 0 end,
+    obs_data_release = function() end,
     obs_frontend_get_last_replay = function() return nil end,
     obs_frontend_get_last_recording = function() return nil end,
 }
@@ -164,6 +167,31 @@ for _ = 1, 5 do
 end
 check("5 saves: no failures counted", K.fails, 0)
 check("5 saves: no restart request", request_exists(), false)
+
+-- 8d) After a save the buffer is flushed, so the next clip only holds footage
+--     since the restart. The game played before the previous save must not
+--     decide the folder of the next clip (it did: the full 600 s was scored).
+fresh(); tick(20)
+replay_settings = { max_time_sec = 600 }
+local sorted_to = nil
+M.move_to_folder = function(_, folder) sorted_to = folder end
+local fg = "FortniteClient-Win64-Shipping"
+M.foreground_info = function() return fg, 2.0 end
+on_event(obslua.OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED)
+tick(500)                                        -- 500 s of Fortnite
+on_event(obslua.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED)
+check("first clip -> Fortnite", sorted_to, "FortniteClient-Win64-Shipping")
+active = false
+on_event(obslua.OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED)
+do_start()
+on_event(obslua.OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED)
+fg = "Cyberpunk2077"
+tick(60)                                         -- 60 s of Cyberpunk, then save
+on_event(obslua.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED)
+check("clip after flush scores only post-flush focus", sorted_to, "Cyberpunk2077")
+M.move_to_folder = function() end
+M.foreground_info = function() return "FortniteClient-Win64-Shipping", 2.0 end
+replay_settings = nil
 
 -- 9) A fault inside keep-alive must not break focus sampling.
 fresh(); tick(20)

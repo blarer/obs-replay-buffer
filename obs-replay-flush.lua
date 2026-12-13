@@ -202,7 +202,9 @@ if obs then
     function M.foreground_info()
         local hwnd = user32.GetForegroundWindow()
         if hwnd == nil then return nil end
-        if hwnd ~= cached_hwnd then
+        -- A failed lookup (process exiting, access denied) is retried next
+        -- sample instead of being cached for the life of the window.
+        if hwnd ~= cached_hwnd or not cached_exe then
             cached_hwnd, cached_exe = hwnd, exe_for(hwnd)
         end
         if not cached_exe then return nil end
@@ -237,6 +239,11 @@ end
 
 local restarting = false
 local rec_start_t = nil
+-- When the replay buffer last (re)started. After a save the buffer is
+-- flushed, so the next clip holds only footage since then, not the full
+-- configured length. Scoring the full length would let the game from BEFORE
+-- the previous save decide the folder.
+M.buffer_since = nil
 
 -- ------------------------------------------------ replay buffer keep-alive ---
 -- The buffer must always be running while OBS is open. This replaces the old
@@ -377,11 +384,14 @@ end
 function on_event(event)
     if event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED then
         -- Only footage actually inside the clip should decide the folder.
-        M.move_to_folder(obs.obs_frontend_get_last_replay(),
-                         M.folder_for_clip(replay_seconds()))
+        local secs = replay_seconds()
+        if M.buffer_since then secs = math.min(secs, math.max(M.now() - M.buffer_since, 1)) end
+        M.move_to_folder(obs.obs_frontend_get_last_replay(), M.folder_for_clip(secs))
         restarting = true
         K.hold_until = M.now() + FLUSH_HOLD
         obs.timer_add(do_stop, 100)
+    elseif event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_STARTED then
+        M.buffer_since = M.now()
     elseif event == obs.OBS_FRONTEND_EVENT_REPLAY_BUFFER_STOPPED and restarting then
         restarting = false
         K.hold_until = M.now() + FLUSH_HOLD   -- do_start fires in 500 ms
