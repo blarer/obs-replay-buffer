@@ -26,6 +26,9 @@ test suites, and uninstalls cleanly.
 |---|---|
 | `obs-replay-flush.lua` | Runs inside OBS. After every save it restarts the buffer (so clips never overlap), moves the clip into `Videos\<game>\`, and restarts the buffer if OBS ever drops it. The folder is chosen by sampling which app had focus during the clip, so alt-tabbing to Discord before you press the key does not matter. |
 | `obs-replay-watchdog.ps1` + `obs-watchdog-gate.vbs` | Scheduled task, once a minute. First run after boot launches OBS minimized with the buffer on. If you close OBS it shows a toast with **Relaunch now** / **Stay off 5 min**, and relaunches anyway after 5 minutes of no answer. If the Lua script reports the buffer cannot start (NVENC not ready after boot, etc.) it restarts OBS, up to twice per boot. |
+| `obs-tray.exe` (built from `obs-tray.cs`) | Tray icon, started at logon. Red dot: clipping. Amber: paused. Dark: off. Gray: OBS not running yet. Click it to **Pause for** 15 min to 4 h or a custom time (OBS closes and comes back by itself when the time is up, even after a reboot), **Turn off** until you pick **Resume now**, or open the clips folder. |
+| Notifications | All of them (OBS closed, recovery gave up, pause over) come from `obs-tray.exe` under their own name, **OBS Replay Buffer**, with the red-dot icon, so they can be muted on their own in Settings > System > Notifications. |
+| Clip cleanup | Once per boot the watchdog deletes replay clips older than 4 months: files named with your replay prefix (e.g. `rb ...mp4`) in the output folder and its game subfolders. Recordings and trimmed copies (`*_trim_*`) are never touched. |
 | `setup.ps1` | Installs all of the above in one go. Also `-Status` and `-Uninstall`. |
 | `tools/sort_clips.py` | Optional. Re-sorts clips that were already filed under the wrong folder by looking at the video content. Needs Python + ffmpeg. |
 
@@ -48,6 +51,8 @@ That's it. setup will:
 - register `obs-replay-flush.lua` in your OBS scene collection,
 - register the toast-button handler (per-user, HKCU only),
 - register the scheduled task **OBS Replay Buffer Watchdog** running as you,
+- build the tray icon with the C# compiler built into Windows and start it at
+  logon (HKCU Run key),
 - start OBS minimized to the tray,
 - print a status report so you can see every piece is green.
 
@@ -65,8 +70,8 @@ each profile, the scheduled task's last result, and the last watchdog log lines.
 ### Uninstall
 
 Double-click **`uninstall.cmd`**. Removes the scheduled task, the protocol
-handler and the script entry from OBS. Your OBS settings and clips are left
-alone.
+handler, the tray icon and the script entry from OBS. Your OBS settings and
+clips are left alone.
 
 ## How the sorting decides the folder
 
@@ -91,8 +96,9 @@ Everything lives in OBS's own settings, so change them the normal way
 (Settings > Output > Replay Buffer: length and size; Settings > Hotkeys:
 "Save Replay"). The script reads the buffer length from OBS at save time.
 
-The watchdog's grace and snooze windows (5 min each) and the per-boot restart
-cap (2) are at the top of `obs-watchdog-common.ps1`.
+The watchdog's grace and snooze windows (5 min each), the per-boot restart
+cap (2) and the clip retention (`$RetentionMonths = 4`; `0` keeps clips
+forever) are at the top of `obs-watchdog-common.ps1`.
 
 ## Running without an NVIDIA GPU
 
@@ -139,7 +145,8 @@ obs-replay-flush.lua                     the OBS script
 obs-replay-watchdog.ps1                  watchdog entry (Task Scheduler -> gate.vbs -> this)
 obs-watchdog-common.ps1                  all watchdog logic (pure decision function + runners)
 obs-watchdog-gate.vbs                    25 ms pre-check so PowerShell only starts when needed
-obs-watchdog-action.ps1 / run-hidden.vbs toast button handler
+obs-watchdog-action.ps1 / run-hidden.vbs toast button + tray menu handler
+obs-tray.cs                              tray icon source (setup builds obs-tray.exe)
 obs-watchdog-task.template.xml           scheduled task, filled in by setup
 run-tests.cmd / tests/                   test suites
 tools/                                   optional after-the-fact visual clip sorter

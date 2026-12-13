@@ -98,6 +98,18 @@ Check 'template is valid XML with 1-min repeat'   $doc.SelectSingleNode('//t:Rep
 Check 'template runs the gate'                    $doc.SelectSingleNode('//t:Exec/t:Arguments', $ns).InnerText '"C:\x\obs-watchdog-gate.vbs"'
 Check 'template uses interactive token (no pw)'   $doc.SelectSingleNode('//t:LogonType', $ns).InnerText 'InteractiveToken'
 
+'--- tray icon ---'
+$csc = Find-Csc
+Check 'csc.exe found (ships with Windows)'        ([bool]$csc) $true
+$exe = Join-Path $tmp 'obs-tray.exe'
+$buildArgs = Get-TrayBuildArgs $csc $exe
+$out = & $csc @buildArgs 2>&1
+Check 'obs-tray.cs compiles with C# 5 csc + WinRT' "$LASTEXITCODE|$(($out | Where-Object { $_ -match 'error|warning' }) -join ' ')" '0|'
+$p = Start-Process $exe -ArgumentList '--notify', 'nonsense' -Wait -PassThru
+Check 'unknown notification kind -> exit 2'        $p.ExitCode 2
+$p = Start-Process $exe -ArgumentList '--notify', 'closed', 'x', '5' -Wait -PassThru
+Check 'bad minutes -> exit 2'                      $p.ExitCode 2
+
 Remove-Item $tmp -Recurse -Force
 "`n$($script:pass) passed, $($script:fail) failed"
 if ($script:fail) { exit 1 }

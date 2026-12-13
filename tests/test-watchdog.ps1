@@ -60,6 +60,23 @@ Check 'new boot restart count starts at 1'           (DR $rOld).State.restarts '
 Check 'no request -> unchanged behavior'             (D $r2 $true).Action 'none'
 Check 'request ignored while OBS is off'             (Get-WatchdogDecision -State (S) -Boot $BOOT -ObsRunning $false -Now $NOW -RestartRequested $true).Action 'toast'
 
+'--- tray: pause / off ---'
+function P($until, $boot = $BOOT) { $s = S $boot; $s.pauseUntil = $until; $s }
+$off = S; $off.disabled = '1'
+$offOld = S $BOOT2; $offOld.disabled = '1'
+Check 'paused, OBS off -> wait-pause'                (D (P $later) $false).Action 'wait-pause'
+Check 'paused across a reboot -> still wait-pause'   (D (P $later $BOOT2) $false).Action 'wait-pause'
+Check 'pause over -> relaunch-pause (no toast)'      (D (P $before) $false).Action 'relaunch-pause'
+Check 'relaunch-pause clears the pause'              (D (P $before) $false).State.pauseUntil ''
+Check 'relaunch-pause records the boot'              (D (P $before $BOOT2) $false).State.lastSeenBoot $BOOT
+Check 'garbage pause -> relaunch (self-heals)'       (D (P 'junk') $false).Action 'relaunch-pause'
+Check 'OBS started by hand during pause -> update'   (D (P $later) $true).Action 'running-update'
+Check '... and the pause is over'                    (D (P $later) $true).State.pauseUntil ''
+Check 'off, OBS off -> wait-disabled'                (D $off $false).Action 'wait-disabled'
+Check 'off survives a reboot (no launch-boot)'       (D $offOld $false).Action 'wait-disabled'
+Check 'off, OBS opened by hand -> hands off'         (D $off $true).Action 'wait-disabled'
+Check 'off ignores Lua restart requests'             (Get-WatchdogDecision -State $off -Boot $BOOT -ObsRunning $true -Now $NOW -RestartRequested $true).Action 'wait-disabled'
+
 '--- legacy boot format migration ---'
 $legacy = S '2026-09-24T08:51:41.5000000-04:00'
 Check 'old ISO boot of SAME boot is migrated'        (Update-LegacyBoot $legacy $BOOT).lastSeenBoot $BOOT
@@ -111,6 +128,109 @@ Invoke-ToastAction 'obs-watchdog:relaunch'
 Check 'relaunch button: launched'                    $script:launches 1
 Invoke-ToastAction 'obs-watchdog:relaunch'
 Check 'relaunch button twice: no second OBS'         $script:launches 1
+
+'--- tray actions through the runner ---'
+$script:obsUp = $true; $script:launches = 0; $script:stops = 0; $script:toasts = 0; $script:notices = 0; $script:clock = $NOW
+Save-State (S)
+Invoke-TrayAction 'pause:30'
+Check 'pause: OBS closed'                            $script:stops 1
+Check 'pause: pauseUntil = now+30'                   (Read-State).pauseUntil $NOW.AddMinutes(30).ToString('o')
+$script:clock = $NOW.AddMinutes(10); Invoke-Watchdog
+Check 'pause: no toast, no relaunch inside pause'    "$($script:toasts)/$($script:launches)" '0/0'
+$script:clock = $NOW.AddMinutes(31); Invoke-Watchdog
+Check 'pause over: relaunched once, no toast'        "$($script:toasts)/$($script:launches)" '0/1'
+Check 'pause over: pause cleared'                    (Read-State).pauseUntil ''
+Check 'pause over: "pause is over" notice shown'     $script:notices 1
+Invoke-TrayAction 'off'
+Check 'off: OBS closed'                              $script:stops 2
+Check 'off: flag set'                                (Read-State).disabled '1'
+$script:clock = $NOW.AddDays(3); Invoke-Watchdog
+Check 'off: days later still nothing'                "$($script:toasts)/$($script:launches)" '0/1'
+Invoke-TrayAction 'resume'
+Check 'resume: launched'                             $script:launches 2
+Check 'resume: flag cleared'                         (Read-State).disabled ''
+Remove-Item $LogFile -ErrorAction SilentlyContinue
+Invoke-Watchdog
+Check 'after resume: steady (quiet)'                 (Test-Path $LogFile) $false
+Invoke-TrayAction 'resume'
+Check 'resume while running: no second OBS'          $script:launches 2
+Invoke-TrayAction 'pause:15'
+Invoke-TrayAction 'off'
+Check 'off replaces a pause'                         "$((Read-State).pauseUntil)|$((Read-State).disabled)" '|1'
+Invoke-TrayAction 'pause:15'
+Check 'pause replaces off'                           (Read-State).disabled ''
+$threw = $false; try { Invoke-TrayAction 'pause:0' } catch { $threw = $true }
+Check 'pause:0 rejected'                             $threw $true
+$threw = $false; try { Invoke-TrayAction 'reboot' } catch { $threw = $true }
+Check 'unknown command rejected'                     $threw $true
+Invoke-TrayAction 'resume'
+
+'--- clip retention ---'
+$vid = Join-Path $tmp 'Videos'
+New-Item -ItemType Directory (Join-Path $vid 'Fortnite') | Out-Null
+function Clip($rel, $daysOld) {
+    $p = Join-Path $vid $rel; 'x' | Set-Content $p
+    (Get-Item $p).LastWriteTime = $NOW.AddDays(-$daysOld); $p
+}
+$script:clock = $NOW
+$oldClip   = Clip 'Fortnite\rb Jul 01 09.00 PM.mp4' 200
+$oldRoot   = Clip 'rb Jun 01 09.00 PM.mkv' 200
+$newClip   = Clip 'Fortnite\rb Nov 01 09.00 PM.mp4' 30
+$trim      = Clip 'Fortnite\rb Jul 01 09.00 PM_trim_9m49s-9m58s.mp4' 200
+$rec       = Clip 'Fortnite\2026-07-01 21-00-00.mp4' 200
+$notVideo  = Clip 'Fortnite\rb notes.txt' 200
+$lookalike = Clip 'Fortnite\rbx Jul 01.mp4' 200
+$src = @([pscustomobject]@{ Dir = $vid; Prefix = 'rb' }, [pscustomobject]@{ Dir = $vid; Prefix = 'RB' })
+$would = @(Invoke-ClipRetention -Sources $src -WhatIf)
+Check 'dry run lists only old replay clips'          (($would.Name | Sort-Object) -join '|') 'rb Jul 01 09.00 PM.mp4|rb Jun 01 09.00 PM.mkv'
+Check 'dry run deletes nothing'                      (Test-Path $oldClip) $true
+Check 'recent clip (30 days) not listed'             @($would | Where-Object { $_.Name -like 'rb Nov*' }).Count 0
+Remove-Item $LogFile -ErrorAction SilentlyContinue
+$gone = @(Invoke-ClipRetention -Sources $src)
+Check 'deleted the 2 old clips'                      $gone.Count 2
+Check 'old clip gone, old root clip gone'            "$(Test-Path $oldClip)/$(Test-Path $oldRoot)" 'False/False'
+Check 'kept: new clip, trim, recording, non-video, lookalike' "$(Test-Path $newClip)/$(Test-Path $trim)/$(Test-Path $rec)/$(Test-Path $notVideo)/$(Test-Path $lookalike)" 'True/True/True/True/True'
+Check 'deletion logged'                              ([bool](Select-String -Path $LogFile -Pattern 'deleted 2 replay clip' -Quiet)) $true
+Remove-Item $LogFile -ErrorAction SilentlyContinue
+Check 'nothing old -> nothing deleted'               @(Invoke-ClipRetention -Sources $src).Count 0
+Check 'nothing old -> no log line'                   (Test-Path $LogFile) $false
+$x = Clip 'Fortnite\rb Jan 01 01.00 AM.mp4' 400
+Check 'Months 0 keeps everything'                    @(Invoke-ClipRetention -Sources $src -Months 0).Count 0
+Check 'missing folder is skipped'                    @(Invoke-ClipRetention -Sources @([pscustomobject]@{ Dir = (Join-Path $tmp 'nope'); Prefix = 'rb' })).Count 0
+
+'--- clip sources from OBS profiles ---'
+$ObsConfigDir = Join-Path $tmp 'obs-cfg'
+$prof = Join-Path $ObsConfigDir 'basic\profiles\Game'
+New-Item -ItemType Directory $prof | Out-Null
+@"
+[Output]
+Mode=Advanced
+
+[SimpleOutput]
+FilePath=D:\\Clips
+RecRBPrefix=rb
+
+[AdvOut]
+RecFilePath=C:\\Users\\me\\Videos
+RecRBPrefix=
+"@ | Set-Content (Join-Path $prof 'basic.ini')
+$srcs = @(Get-ReplayClipSources)
+Check 'path unescaped, prefix read'                  (($srcs | ForEach-Object { "$($_.Dir)|$($_.Prefix)" }) -join ';') 'D:\Clips|rb'
+Check 'empty prefix is skipped (cannot tell clips apart)' @($srcs | Where-Object { $_.Dir -like 'C:*' }).Count 0
+$prof2 = Join-Path $ObsConfigDir 'basic\profiles\Untitled'
+New-Item -ItemType Directory $prof2 | Out-Null
+"[AdvOut]`nRecFilePath=E:\\V`n" | Set-Content (Join-Path $prof2 'basic.ini')
+Check 'missing prefix -> OBS default Replay'         (@(Get-ReplayClipSources) | Where-Object { $_.Dir -eq 'E:\V' }).Prefix 'Replay'
+
+'--- launch-boot runs retention ---'
+$script:obsUp = $false; $script:clock = $NOW
+$script:retentionRuns = 0
+function Invoke-ClipRetention { $script:retentionRuns++ }
+Save-State (S $BOOT2)
+Invoke-Watchdog
+Check 'new boot: retention ran once'                 $script:retentionRuns 1
+$script:obsUp = $false; Invoke-Watchdog
+Check 'same boot: retention not run again'           $script:retentionRuns 1
 
 '--- state file robustness ---'
 Set-Content $StateFile '{ this is not json'

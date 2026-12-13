@@ -10,6 +10,11 @@
 #   graceUntil    set when the "OBS closed" toast is shown. When it passes
 #                 with no answer, OBS is relaunched.
 #   snoozeUntil   set by the "Stay off 5 min" button.
+#   pauseUntil    set by the tray icon's "Pause for ..." items. OBS is closed
+#                 and stays closed until then, across reboots, then relaunched
+#                 without a toast. Starting OBS by hand ends the pause.
+#   disabled      '1' when the tray icon's "Turn off" was picked. Nothing is
+#                 launched (not even at boot) until "Resume" clears it.
 #   restarts      OBS restarts done this boot because obs-replay-flush.lua
 #                 asked for one (replay buffer kept failing to start).
 #
@@ -55,8 +60,15 @@ $NvencWaitSec  = 60      # max wait for NVENC before launching anyway. Keep
                          # waits + test timeouts + Stop-Obs under the task's
                          # 3 min ExecutionTimeLimit (worst case ~150 s).
 $LogMaxBytes   = 256KB
-# Toasts need an AppID Windows already knows. This is PowerShell's own.
-$ToastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+# Replay clips older than this many months are deleted once per boot (see
+# Invoke-ClipRetention). 0 keeps clips forever.
+$RetentionMonths = 4
+$VideoExtensions = '.mp4', '.mkv', '.mov', '.flv', '.ts'   # OBS's replay formats
+$ObsConfigDir = if ($env:OBS_WATCHDOG_OBSCONFIG) { $env:OBS_WATCHDOG_OBSCONFIG } `
+                else { Join-Path $env:APPDATA 'obs-studio' }
+# All notifications are shown by obs-tray.exe (built by setup.ps1) under its
+# own app identity, "OBS Replay Buffer".
+$TrayExe = Join-Path $PSScriptRoot 'obs-tray.exe'
 
 # ------------------------------------------------------------ environment ---
 # Small wrappers so tests can replace them.
@@ -156,52 +168,22 @@ function Start-Obs {
         -ArgumentList '--startreplaybuffer', '--minimize-to-tray'
 }
 
-function Show-Toast {
-    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
-    $xml = @"
-<toast scenario="reminder" activationType="protocol" launch="obs-watchdog:relaunch">
-  <visual>
-    <binding template="ToastGeneric">
-      <text>OBS closed - replay buffer is OFF</text>
-      <text>Auto-restarts in $GraceMinutes minutes unless you pick.</text>
-    </binding>
-  </visual>
-  <actions>
-    <action content="Relaunch now" activationType="protocol" arguments="obs-watchdog:relaunch"/>
-    <action content="Stay off $SnoozeMinutes min" activationType="protocol" arguments="obs-watchdog:snooze"/>
-  </actions>
-  <audio src="ms-winsoundevent:Notification.Default"/>
-</toast>
-"@
-    $doc = New-Object Windows.Data.Xml.Dom.XmlDocument
-    $doc.LoadXml($xml)
-    $toast = New-Object Windows.UI.Notifications.ToastNotification($doc)
-    $toast.Tag = 'obs-watchdog'
-    $toast.Group = 'obs-watchdog'
-    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($ToastAppId).Show($toast)
+# obs-tray.exe is a GUI program, so PowerShell would not wait for it with &.
+# Throws on failure so callers can log it (see 'TOAST FAILED').
+function Invoke-TrayExe([string[]]$ArgList) {
+    if (-not (Test-Path $TrayExe)) { throw 'obs-tray.exe is missing (re-run setup.ps1)' }
+    $p = Start-Process -FilePath $TrayExe -ArgumentList $ArgList -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "obs-tray.exe $($ArgList -join ' ') exited $($p.ExitCode)" }
 }
 
-function Remove-Toast {
-    try {
-        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-        [Windows.UI.Notifications.ToastNotificationManager]::History.Remove('obs-watchdog', 'obs-watchdog', $ToastAppId)
-    } catch {}
-}
+# "OBS closed" with Relaunch now / Stay off buttons (obs-watchdog: protocol).
+function Show-Toast { Invoke-TrayExe '--notify', 'closed', $GraceMinutes, $SnoozeMinutes }
 
-# Plain notice, no buttons. Used when automatic recovery has given up.
-function Show-Notice([string]$Title, [string]$Body) {
-    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
-    $doc = New-Object Windows.Data.Xml.Dom.XmlDocument
-    $doc.LoadXml("<toast><visual><binding template='ToastGeneric'><text></text><text></text></binding></visual></toast>")
-    $t = $doc.GetElementsByTagName('text')
-    $null = $t.Item(0).AppendChild($doc.CreateTextNode($Title))
-    $null = $t.Item(1).AppendChild($doc.CreateTextNode($Body))
-    $toast = New-Object Windows.UI.Notifications.ToastNotification($doc)
-    $toast.Tag = 'obs-notice'; $toast.Group = 'obs-watchdog'
-    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($ToastAppId).Show($toast)
-}
+function Remove-Toast { try { Invoke-TrayExe '--clear' } catch {} }
+
+# Plain notice, no buttons: 'giveup' (automatic recovery failed) or
+# 'pause-over' (a tray pause ended and OBS is back).
+function Show-Notice([string]$Kind) { Invoke-TrayExe '--notify', $Kind }
 
 # ---------------------------------------------------------------- logging ---
 # One line per real action. Quiet runs write nothing. Rotates at 256 KB.
@@ -218,7 +200,7 @@ function Write-Log([string]$Source, [string]$Message) {
 
 # ------------------------------------------------------------------ state ---
 
-function New-State { [ordered]@{ lastSeenBoot = ''; snoozeUntil = ''; graceUntil = ''; restarts = '' } }
+function New-State { [ordered]@{ lastSeenBoot = ''; snoozeUntil = ''; graceUntil = ''; restarts = ''; pauseUntil = ''; disabled = '' } }
 
 function Read-State {
     $s = New-State
@@ -297,6 +279,8 @@ function Update-LegacyBoot($State, [string]$Boot) {
 # Pure: no side effects, so every branch is unit-tested.
 # Returns @{ Action = ...; State = <new state> }.
 #
+#   Turned off from the tray            -> wait-disabled (hands off, OBS
+#                                          running or not)
 #   OBS running:
 #     restart requested by Lua         -> restart-obs, or restart-giveup
 #                                          once $MaxRestarts were done this boot
@@ -304,6 +288,8 @@ function Update-LegacyBoot($State, [string]$Boot) {
 #     otherwise (new boot / timers set) -> running-update, or
 #                                          running-clear-toast if a toast was pending
 #   OBS not running:
+#     paused from the tray, not over   -> wait-pause    (even across a reboot)
+#     paused from the tray, over       -> relaunch-pause
 #     boot differs                     -> launch-boot   (silent, no question)
 #     snoozed                          -> wait-snooze
 #     toast pending, grace not over    -> wait-grace
@@ -316,20 +302,31 @@ function Get-WatchdogDecision {
     foreach ($k in @($s.Keys)) { $s[$k] = [string]$State[$k] }
     if ($s.lastSeenBoot -ne $Boot) { $s.restarts = '' }   # the cap is per boot
 
+    if ($s.disabled) { return @{ Action = 'wait-disabled'; State = $s } }
+
     if ($ObsRunning) {
         if ($RestartRequested) {
             $n = 0; $null = [int]::TryParse($s.restarts, [ref]$n)
-            $s.lastSeenBoot = $Boot; $s.snoozeUntil = ''; $s.graceUntil = ''
+            $s.lastSeenBoot = $Boot; $s.snoozeUntil = ''; $s.graceUntil = ''; $s.pauseUntil = ''
             if ($n -ge $MaxRestarts) { return @{ Action = 'restart-giveup'; State = $s } }
             $s.restarts = [string]($n + 1)
             return @{ Action = 'restart-obs'; State = $s }
         }
-        if ($s.lastSeenBoot -eq $Boot -and -not $s.snoozeUntil -and -not $s.graceUntil) {
+        if ($s.lastSeenBoot -eq $Boot -and -not $s.snoozeUntil -and -not $s.graceUntil -and -not $s.pauseUntil) {
             return @{ Action = 'none'; State = $s }
         }
+        # OBS running while paused means it was started by hand: pause over.
         $action = if ($s.graceUntil) { 'running-clear-toast' } else { 'running-update' }
-        $s.lastSeenBoot = $Boot; $s.snoozeUntil = ''; $s.graceUntil = ''
+        $s.lastSeenBoot = $Boot; $s.snoozeUntil = ''; $s.graceUntil = ''; $s.pauseUntil = ''
         return @{ Action = $action; State = $s }
+    }
+
+    if ($s.pauseUntil) {
+        $pause = ConvertTo-Time $s.pauseUntil
+        if ($pause -and $Now -lt $pause) { return @{ Action = 'wait-pause'; State = $s } }
+        # Over (or an unreadable time, which self-heals here): back to normal.
+        $s.lastSeenBoot = $Boot; $s.pauseUntil = ''; $s.snoozeUntil = ''; $s.graceUntil = ''
+        return @{ Action = 'relaunch-pause'; State = $s }
     }
 
     if ($s.lastSeenBoot -ne $Boot) {
@@ -364,7 +361,7 @@ function Invoke-Watchdog {
         $d = Get-WatchdogDecision -State $state -Boot $boot `
                 -ObsRunning (Test-ObsRunning) -Now (Get-Now) `
                 -RestartRequested (Test-RestartRequested)
-        if ($d.Action -in 'none', 'wait-snooze', 'wait-grace') {
+        if ($d.Action -in 'none', 'wait-snooze', 'wait-grace', 'wait-pause', 'wait-disabled') {
             # A migrated legacy boot must still be written, or the VBS gate
             # never sees a match and starts PowerShell every minute.
             if ($d.State.lastSeenBoot -ne $before) {
@@ -382,6 +379,14 @@ function Invoke-Watchdog {
             'launch-boot' {
                 Start-Obs
                 Write-Log 'watchdog' 'first run this boot: launched OBS'
+                try { $null = Invoke-ClipRetention }
+                catch { Write-Log 'retention' "ERROR: $($_.Exception.Message)" }
+            }
+            'relaunch-pause' {
+                Start-Obs
+                Write-Log 'watchdog' 'pause is over: relaunched OBS'
+                try { Show-Notice 'pause-over' }
+                catch { Write-Log 'watchdog' "NOTICE FAILED ($($_.Exception.Message))" }
             }
             'toast' {
                 try {
@@ -410,11 +415,115 @@ function Invoke-Watchdog {
             'restart-giveup' {
                 Clear-RestartRequest
                 Write-Log 'watchdog' "replay buffer still failing after $MaxRestarts OBS restarts this boot: gave up, notified user"
-                try { Show-Notice 'OBS replay buffer is NOT running' 'Restarting OBS did not fix it. Open OBS to see the error. Clips are not being saved.' }
+                try { Show-Notice 'giveup' }
                 catch { Write-Log 'watchdog' "NOTICE FAILED ($($_.Exception.Message))" }
             }
         }
     }
+}
+
+# Tray icon menu (obs-tray.exe runs obs-watchdog-action.ps1 -Tray <command>).
+# Deliberately not reachable through the obs-watchdog: URL protocol, so a web
+# page can't turn clipping off.
+#   pause:<minutes>  close OBS, relaunch it when the time is up
+#   off              close OBS, launch nothing until resume
+#   resume           clear pause/off, launch OBS now
+# OBS is closed while holding the lock: a watchdog run in between would see
+# OBS still up and take that as "started by hand", ending the pause.
+function Invoke-TrayAction([string]$Command) {
+    Invoke-Locked {
+        $s = Read-State
+        $s.snoozeUntil = ''; $s.graceUntil = ''
+        if ($Command -match '^pause:(\d{1,6})$' -and [int]$Matches[1] -ge 1) {
+            $min = [int]$Matches[1]
+            $s.pauseUntil = (Get-Now).AddMinutes($min).ToString('o'); $s.disabled = ''
+            Save-State $s
+            Remove-Toast
+            Stop-Obs
+            Write-Log 'tray' "paused for $min min: OBS closed until $($s.pauseUntil)"
+        } elseif ($Command -eq 'off') {
+            $s.pauseUntil = ''; $s.disabled = '1'
+            Save-State $s
+            Remove-Toast
+            Stop-Obs
+            Write-Log 'tray' 'turned off: OBS closed, nothing relaunches until Resume'
+        } elseif ($Command -eq 'resume') {
+            $s.pauseUntil = ''; $s.disabled = ''; $s.lastSeenBoot = Get-BootId
+            Save-State $s
+            Remove-Toast
+            if (Test-ObsRunning) { Write-Log 'tray' 'resumed: OBS was already running' }
+            else { Start-Obs; Write-Log 'tray' 'resumed: launched OBS' }
+        } else {
+            throw "unknown tray command '$Command'"
+        }
+    }
+}
+
+# --------------------------------------------------------- clip retention ---
+# Where replay clips land, read from every OBS profile: the output folder and
+# the replay filename prefix. Clips sit in that folder or one level down
+# (obs-replay-flush.lua moves them into <folder>\<game>\). OBS writes
+# backslashes doubled in basic.ini.
+function Get-ReplayClipSources {
+    $found = @{}
+    $profiles = Join-Path $ObsConfigDir 'basic\profiles'
+    foreach ($dir in @(Get-ChildItem $profiles -Directory -ErrorAction SilentlyContinue)) {
+        $ini = Join-Path $dir.FullName 'basic.ini'
+        if (-not (Test-Path $ini)) { continue }
+        $vals = @{}; $section = ''
+        foreach ($line in [IO.File]::ReadAllLines($ini)) {
+            if ($line -match '^\[(.+)\]\s*$') { $section = $Matches[1]; continue }
+            if ($line -match '^([^=]+)=(.*)$') { $vals["$section.$($Matches[1].Trim())"] = $Matches[2].Trim() }
+        }
+        foreach ($pair in @(@('SimpleOutput.FilePath', 'SimpleOutput.RecRBPrefix'), @('AdvOut.RecFilePath', 'AdvOut.RecRBPrefix'))) {
+            $path = $vals[$pair[0]]
+            $path = if ($path) { $path -replace '\\\\', '\' } else { [Environment]::GetFolderPath('MyVideos') }
+            $prefix = $vals[$pair[1]]
+            if ($null -eq $prefix) { $prefix = 'Replay' }     # OBS's default
+            if (-not $prefix) { continue }                     # no prefix: can't tell clips apart, skip
+            $found["$path|$prefix".ToLowerInvariant()] = [pscustomobject]@{ Dir = $path; Prefix = $prefix }
+        }
+    }
+    @($found.Values)
+}
+
+# Deletes replay clips (name starts with the replay prefix and a space, video
+# extension) last written more than $Months months ago. Recordings (no replay
+# prefix) and trimmed copies (*_trim_*) are kept. Returns the files deleted,
+# or with -WhatIf the files that would be.
+function Invoke-ClipRetention {
+    param([int]$Months = $RetentionMonths, $Sources = (Get-ReplayClipSources), [switch]$WhatIf)
+    if ($Months -le 0) { return @() }
+    $cutoff = (Get-Now).AddMonths(-$Months)
+    $seen = @{}
+    $old = New-Object Collections.Generic.List[IO.FileInfo]
+    foreach ($src in @($Sources)) {
+        if (-not (Test-Path -LiteralPath $src.Dir -PathType Container)) { continue }
+        $start = $src.Prefix + ' '
+        $files = @(Get-ChildItem -LiteralPath $src.Dir -File -ErrorAction SilentlyContinue) +
+                 @(Get-ChildItem -LiteralPath $src.Dir -Directory -ErrorAction SilentlyContinue |
+                   ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue })
+        foreach ($f in $files) {
+            if ($f.LastWriteTime -ge $cutoff) { continue }
+            if (-not $f.Name.StartsWith($start, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($f.Name -match '_trim_') { continue }
+            if ($VideoExtensions -notcontains $f.Extension.ToLowerInvariant()) { continue }
+            if ($seen.ContainsKey($f.FullName)) { continue }
+            $seen[$f.FullName] = $true
+            $old.Add($f)
+        }
+    }
+    if ($WhatIf -or $old.Count -eq 0) { return @($old) }
+
+    $deleted = @(); $bytes = 0; $failed = 0
+    foreach ($f in $old) {
+        try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $deleted += $f; $bytes += $f.Length }
+        catch { $failed++ }
+    }
+    $msg = 'deleted {0} replay clip(s) older than {1} months ({2:N1} GB)' -f $deleted.Count, $Months, ($bytes / 1GB)
+    if ($failed) { $msg += ", $failed could not be deleted (in use?)" }
+    Write-Log 'retention' $msg
+    $deleted
 }
 
 function Invoke-ToastAction([string]$Uri) {

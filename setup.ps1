@@ -17,14 +17,18 @@
        "OBS closed" toast's buttons work.
     5. Registers the "OBS Replay Buffer Watchdog" scheduled task (runs the
        VBS gate every minute, as the current user, no admin needed).
-    6. Starts OBS if it isn't running.
+    6. Builds the tray icon (obs-tray.exe, from obs-tray.cs, with the C#
+       compiler that ships with Windows), starts it at logon (HKCU Run key)
+       and starts it now. Its menu pauses clipping or turns it off.
+    7. Starts OBS if it isn't running.
 
   OBS must be CLOSED for steps 2-3 (OBS overwrites its config files on exit).
   setup closes it for you and starts it again at the end.
 
 .PARAMETER Uninstall
-  Remove the scheduled task, the protocol handler, and the script entry from
-  OBS. Leaves OBS settings (replay buffer, hotkey) and your clips alone.
+  Remove the scheduled task, the protocol handler, the tray icon, and the
+  script entry from OBS. Leaves OBS settings (replay buffer, hotkey) and your
+  clips alone.
 
 .PARAMETER Status
   Print what is installed and whether it is healthy. Changes nothing.
@@ -62,6 +66,7 @@ $Gate     = Join-Path $Root 'obs-watchdog-gate.vbs'
 $Action   = Join-Path $Root 'obs-watchdog-action.ps1'
 $Hidden   = Join-Path $Root 'run-hidden.vbs'
 $Template = Join-Path $Root 'obs-watchdog-task.template.xml'
+$TraySrc  = Join-Path $Root 'obs-tray.cs'   # $TrayExe comes from obs-watchdog-common.ps1
 $ObsCfg   = if ($ObsConfig) { $ObsConfig } elseif ($env:OBS_SETUP_CONFIG) { $env:OBS_SETUP_CONFIG } else { Join-Path $env:APPDATA 'obs-studio' }
 
 function Say($msg)  { Write-Host "  $msg" }
@@ -74,7 +79,7 @@ function Step($msg) { Write-Host ""; Write-Host "== $msg" -ForegroundColor Cyan 
 
 if ([Environment]::OSVersion.Platform -ne 'Win32NT') { Fail 'Windows only.' }
 if ($PSVersionTable.PSVersion.Major -lt 5) { Fail 'Needs Windows PowerShell 5.1 or newer (ships with Windows 10/11).' }
-foreach ($f in $Lua, $Gate, $Action, $Hidden, $Template, (Join-Path $Root 'obs-watchdog-common.ps1'), (Join-Path $Root 'obs-replay-watchdog.ps1')) {
+foreach ($f in $Lua, $Gate, $Action, $Hidden, $Template, $TraySrc, (Join-Path $Root 'obs-watchdog-common.ps1'), (Join-Path $Root 'obs-replay-watchdog.ps1')) {
     if (-not (Test-Path $f)) { Fail "Missing $f. Run setup.ps1 from the cloned repo folder." }
 }
 
@@ -228,6 +233,66 @@ function Register-WatchdogTask {
 }
 function Unregister-WatchdogTask { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue }
 
+# ---------------------------------------------------------------- tray icon ---
+
+$RunKey   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$RunValue = 'OBS Replay Buffer Tray'
+
+function Get-TrayProcess {
+    @(Get-Process obs-tray -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -eq $TrayExe } catch { $false } })
+}
+function Stop-Tray { Get-TrayProcess | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300 }
+
+# .NET Framework 4.x is part of Windows 10/11, and so is its csc.exe (C# 5).
+function Find-Csc {
+    foreach ($fw in 'Framework64', 'Framework') {
+        $c = Join-Path $env:WINDIR "Microsoft.NET\$fw\v4.0.30319\csc.exe"
+        if (Test-Path $c) { return $c }
+    }
+    $null
+}
+# Notifications use WinRT. Its metadata ships in System32\WinMetadata, and
+# the two facades that let .NET Framework code call it sit beside csc.exe.
+function Get-TrayBuildArgs([string]$Csc, [string]$Out) {
+    $fw = Split-Path $Csc
+    $wm = Join-Path $env:WINDIR 'System32\WinMetadata'
+    @('/nologo', '/target:winexe', '/optimize+', "/out:$Out",
+      '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll',
+      "/r:$wm\Windows.UI.winmd", "/r:$wm\Windows.Data.winmd", "/r:$wm\Windows.Foundation.winmd",
+      "/r:$fw\System.Runtime.WindowsRuntime.dll", "/r:$fw\System.Runtime.dll",
+      $TraySrc)
+}
+function Build-Tray {
+    $csc = Find-Csc
+    if (-not $csc) { throw 'C# compiler (csc.exe from .NET Framework 4) not found' }
+    Stop-Tray   # a running obs-tray.exe locks the file
+    $buildArgs = Get-TrayBuildArgs $csc $TrayExe
+    $out = & $csc @buildArgs 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "obs-tray.cs did not compile:`n$($out -join "`n")" }
+}
+# obs-tray.exe registers this itself (name + icon on notifications).
+$AppIdKey = 'HKCU:\Software\Classes\AppUserModelId\OBSReplayBuffer'
+function Get-TrayRunCommand {
+    try { (Get-ItemProperty $RunKey -Name $RunValue -ErrorAction Stop).$RunValue } catch { $null }
+}
+function Register-Tray { Set-ItemProperty -Path $RunKey -Name $RunValue -Value "`"$TrayExe`"" }
+function Unregister-Tray { Remove-ItemProperty -Path $RunKey -Name $RunValue -ErrorAction SilentlyContinue }
+# Windows 11 hides new tray icons behind the ^ overflow. Its per-icon entry
+# appears once the icon has been shown; IsPromoted=1 keeps it on the taskbar.
+# Windows 10 has no such key: nothing to do there.
+function Promote-TrayIcon {
+    $key = 'HKCU:\Control Panel\NotifyIconSettings'
+    for ($i = 0; $i -lt 10; $i++) {
+        # GetValue returns $null for a missing value (StrictMode-safe).
+        $hit = @(Get-ChildItem $key -ErrorAction SilentlyContinue | Where-Object { $_.GetValue('ExecutablePath') -eq $TrayExe })
+        if ($hit) { $hit | ForEach-Object { Set-ItemProperty $_.PSPath -Name IsPromoted -Value 1 -Type DWord }; return $true }
+        if (-not (Test-Path $key)) { return $false }
+        Start-Sleep -Milliseconds 500
+    }
+    $false
+}
+
 # ------------------------------------------------------------------ status ---
 
 function Show-Status {
@@ -261,6 +326,25 @@ function Show-Status {
         if ($args -notmatch [regex]::Escape($Gate)) { Warn "task points at a different folder: $args. Re-run setup." }
     } else { Warn "scheduled task '$TaskName' not registered" }
 
+    $run = Get-TrayRunCommand
+    if (-not (Test-Path $TrayExe)) { Warn 'tray icon not built (obs-tray.exe missing). Re-run setup.' }
+    elseif ($run -and $run -match [regex]::Escape($TrayExe)) {
+        if (Get-TrayProcess) { Ok 'tray icon running, starts at logon' } else { Warn 'tray icon starts at logon but is not running now' }
+    } elseif ($run) { Warn "tray icon autostart points elsewhere: $run. Re-run setup." }
+    else { Warn 'tray icon does not start at logon. Re-run setup.' }
+    if (Test-Path $AppIdKey) { Ok "notifications show as '$((Get-ItemProperty $AppIdKey).DisplayName)'" }
+    else { Warn 'notification identity not registered yet (obs-tray.exe registers it when it starts)' }
+
+    $state = Join-Path $Root 'obs-watchdog-state.json'
+    $s = $null
+    if (Test-Path $state) { try { $s = Get-Content $state -Raw | ConvertFrom-Json } catch { Warn 'watchdog state file unreadable (the watchdog rewrites it)' } }
+    if ($s) {
+        if ((Test-HasProp $s 'disabled') -and $s.disabled -eq '1') { Warn 'clipping is turned OFF from the tray icon (Resume to turn it back on)' }
+        elseif ((Test-HasProp $s 'pauseUntil') -and $s.pauseUntil) { Warn "clipping is paused until $($s.pauseUntil)" }
+    }
+    if ($RetentionMonths -gt 0) { Ok "replay clips older than $RetentionMonths months are deleted at each boot" }
+    else { Say 'clip retention off (RetentionMonths = 0)' }
+
     $cmd = Get-ProtocolCommand
     if ($cmd -and $cmd -match [regex]::Escape($Action)) { Ok 'obs-watchdog: protocol handler registered' }
     elseif ($cmd) { Warn "protocol handler points elsewhere: $cmd. Re-run setup." }
@@ -288,6 +372,9 @@ if ($Uninstall) {
     Step 'Uninstall'
     Unregister-WatchdogTask; Ok 'scheduled task removed'
     Unregister-Protocol;     Ok 'protocol handler removed'
+    Unregister-Tray; Stop-Tray
+    Remove-Item $AppIdKey -Recurse -Force -ErrorAction SilentlyContinue
+    Ok 'tray icon and notification identity removed'
     $scene = Get-ObsSceneCollectionFile
     if ($scene -and (Test-LuaRegistered $scene)) {
         if (Test-ObsRunning) { Say 'closing OBS to edit its scene collection'; Stop-Obs }
@@ -340,6 +427,12 @@ Register-Protocol; Ok 'registered'
 
 Step "Scheduled task '$TaskName'"
 Register-WatchdogTask; Ok 'registered (runs every minute as you, no admin needed)'
+
+Step 'Tray icon'
+Build-Tray;    Ok 'built obs-tray.exe'
+Register-Tray; Ok 'starts at logon (HKCU Run key, current user only)'
+Start-Process -FilePath $TrayExe; Ok 'started: click the dot in the taskbar tray to pause or turn off'
+if (Promote-TrayIcon) { Ok 'pinned to the taskbar (not hidden behind ^)' }
 
 # Fresh state so the first watchdog run treats this as a new boot and doesn't
 # toast about an "unexpected close" that was actually us.

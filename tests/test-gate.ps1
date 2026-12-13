@@ -35,6 +35,7 @@ function Case($name, $content, $expect) {
     else { $script:fail++; "FAIL  $name  expected=$expect got=$got" }
 }
 function J($b, $s, $g) { @{ lastSeenBoot = $b; snoozeUntil = $s; graceUntil = $g } | ConvertTo-Json }
+function J2($b, $p, $d) { @{ lastSeenBoot = $b; snoozeUntil = ''; graceUntil = ''; pauseUntil = $p; disabled = $d } | ConvertTo-Json }
 
 Case 'steady state (OBS up, boot handled, no timers)' (J $boot '' '')                 'skip'
 Case 'toast pending'                                  (J $boot '' '2099-01-01T00:00:00') 'run'
@@ -49,6 +50,12 @@ Case 'compact JSON (no spaces) still parsed'          ('{"lastSeenBoot":"' + $bo
 Case 'state file is a folder (unreadable)'            'DIR'                             'run'
 Case 'duplicate field'                                ('{"lastSeenBoot":"' + $boot + '","lastSeenBoot":"' + $boot + '","snoozeUntil":"","graceUntil":""}') 'run'
 Case 'real state file written by Save-State'          'SAVESTATE'                       'skip'
+Case 'old state file without pauseUntil/disabled'     (J $boot '' '')                   'skip'
+Case 'new fields present and empty'                   (J2 $boot '' '')                  'skip'
+Case 'paused from the tray'                           (J2 $boot '2099-01-01T00:00:00' '') 'run'
+Case 'turned off from the tray'                       (J2 $boot '' '1')                 'skip'
+Case 'turned off, other boot, timers set'             ('{"lastSeenBoot":"x","snoozeUntil":"y","graceUntil":"z","disabled":"1"}') 'skip'
+Case 'duplicate pauseUntil'                           ('{"lastSeenBoot":"' + $boot + '","snoozeUntil":"","graceUntil":"","pauseUntil":"","pauseUntil":""}') 'run'
 
 # Lua asked for an OBS restart: must run even in an otherwise steady state.
 $req = Join-Path $tmp 'obs-restart-request'
