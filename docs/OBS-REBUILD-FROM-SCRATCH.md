@@ -4,7 +4,7 @@
 
 Written 2026-09-24 for an AI (or human) with **no memory** of the original work. Follow it top to bottom on a fresh Windows 11 PC and you get the exact same setup. Every value was read off the working machine, not guessed. The full source of every file is in the **Appendix**, so this file alone is enough even if `C:\Users\<you>\obs-replay-buffer` is gone.
 
-A picture of the whole flow: `OBS-flow.png` (source `OBS-flow.mmd`, render command in section 6).
+A picture of the whole flow: [OBS-flow.mmd](OBS-flow.mmd) (command to render it as a PNG in section 6).
 
 ---
 
